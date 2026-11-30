@@ -117,6 +117,14 @@ recovery hint that follows it; and the clone error is bounded at 500 characters,
 tracked path fits (`backend/clone_setup.py`, `tests/test_clone_setup_windows_longpaths.py`,
 `tests/test_clone_setup_git_failure_detail.py`).
 
+kirodotdev/KiroCrew#42898 (kirodotdev/KiroCrew#42343) is ported with its tests:
+`author_bug_fix` and `author_perf_fix` raise when `git status --porcelain` exits
+non-zero, naming the exit code and git's first stderr line, so a failed status is
+recorded as `STATUS_ERROR` instead of reading as "no change" and dropping the agent's fix
+as `no_defect` (`spine/agent_runner_authoring.py`, `spine/agent_runner.py`,
+`tests/test_ai_agent_runner_coverage.py`, `tests/test_dogfood_learnings_tracks.py`,
+`tests/test_agent_runner_owner_bindings.py`).
+
 Paths with a line number below refer to the snapshot commit. A **gap** is something the
 built-in gets from Kiro Crew that an external app has no public way to get yet;
 closing one is a Kiro Crew change (a generic, app-agnostic App Kit seam), not a
