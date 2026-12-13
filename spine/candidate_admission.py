@@ -9,6 +9,7 @@ object whose ``request_sha256`` is the SHA-256 of the exact request bytes and wh
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import json
@@ -23,21 +24,39 @@ from typing import TYPE_CHECKING
 from ..backend import _host
 from . import ledger as L
 from .driver_git import _git
-from .push_policy import normalize_branch, strip_credential_env, write_protected_targets
+from .push_policy import (
+    make_write_protected_folders,
+    normalize_branch,
+    strip_credential_env,
+    write_protected_targets,
+    write_protected_targets_beside,
+)
 
 if TYPE_CHECKING:
     from .contracts import Proposal
     from .driver import Driver
 
+#: The checker's spawn below App Kit level 94 (:func:`_ask_private`), as before: the
+#: sandbox spawn pair and the process-group kill, until the app requires that level.
 SIGKILL = _host.need("platform_compat", "SIGKILL")
 kill_popen_tree = _host.need("platform_compat", "kill_popen_tree")
 kill_process_group = _host.need("platform_compat", "kill_process_group")
 pgroup_exists = _host.need("platform_compat", "pgroup_exists")
 popen_limited = _host.need("sandbox", "popen_limited")
 sandboxed_spawn_argv = _host.need("sandbox", "sandboxed_spawn_argv")
+#: The checker's spawn from App Kit level 94 (:func:`_ask_sdk`).
+OutputLimitExceeded = _host.need_sdk("OutputLimitExceeded")
+run_sandboxed_async = _host.need_sdk("run_sandboxed_async")
 
 MAX_RESPONSE_BYTES = 65536
 TIMEOUT_S = 60
+
+#: Put in front of the checker's argv, inside the sandbox: the checker's standard error
+#: goes to the null device, as it did before the SDK ran it. The SDK reads both pipes
+#: under one cap and takes no keyword for standard error alone, so without this a
+#: checker that writes a lot there would be refused for it. ``exec`` keeps the checker's
+#: process, and so its process group.
+STDERR_TO_NULL = ("/bin/sh", "-c", 'exec "$@" 2>/dev/null', "sh")
 
 #: Only POSIX gives the checker a process group that can be killed whole once the check
 #: ends. On Windows a process the checker left running would outlive the check, so a
@@ -103,11 +122,62 @@ def _stop_group(proc: subprocess.Popen[bytes]) -> None:
 
 
 def _ask(argv: tuple[str, ...], request: bytes) -> tuple[int, bytes]:
-    """Run the checker in the gate's sandbox; return its exit code and bounded stdout.
+    """Run the checker in a strict sandbox; return its exit code and bounded stdout.
 
     The checker leads its own process group, and whatever it answers that whole group is
-    killed before this returns, so nothing it started still runs when the clone is checked.
+    killed before this returns, so nothing it started still runs when the clone is checked,
+    unless it left the group. From App Kit level 94 (:data:`_host.HIDE_KIRO_HOME_LEVEL`,
+    read through :func:`_host.sdk_seam_level`, as the gate reads it) the backend SDK runs
+    it (:func:`_ask_sdk`); below that level the spawn is the one it was
+    (:func:`_ask_private`), so its view is unchanged there. A mask the SDK refuses refuses
+    the check; it is never retried with the older spawn.
     """
+    if _host.sdk_seam_level() >= _host.HIDE_KIRO_HOME_LEVEL:
+        return _ask_sdk(argv, request)
+    return _ask_private(argv, request)
+
+
+def _ask_sdk(argv: tuple[str, ...], request: bytes) -> tuple[int, bytes]:
+    """The checker through the backend SDK's ``run_sandboxed_async``, from App Kit level 94.
+
+    ``reap_group`` (level 82) kills the checker's group once it answers, times out or is
+    cancelled. The sandbox is the one the target repository's tests get at that level:
+    ``strict``, the whole data home hidden but its four governance files, the
+    write-protected folders beside it hidden, each made first when missing, and
+    ``hide_kiro_home`` (level 94), which hides kiro-cli's own folders whole, ``~/.kiro`` and
+    the one ``KIRO_HOME`` names, with the governance files in them still readable and never
+    writable. Its standard error goes nowhere (:data:`STDERR_TO_NULL`).
+    """
+    data_home = _host.seam("data_home", level=26)
+    folders = make_write_protected_folders(data_home)
+    hidden = write_protected_targets_beside(data_home)
+    if folders.unmet(hidden):
+        # As the gate does: a folder the mask cannot hide is never left open beside it.
+        raise ValueError("a write-protected folder cannot be hidden from the checker")
+    done = asyncio.run(
+        run_sandboxed_async(
+            [*STDERR_TO_NULL, *argv],
+            mode="strict",
+            env=strip_credential_env(dict(os.environ)),
+            input=request,
+            timeout=TIMEOUT_S,
+            cwd=str(Path(argv[0]).parent),
+            # Both pipes are capped just past the largest answer, so a runaway checker
+            # cannot fill memory; standard error is empty (STDERR_TO_NULL).
+            max_output_bytes=MAX_RESPONSE_BYTES + 1,
+            extra_hidden_dirs=hidden,
+            hide_data_home=_host.bound() or True,
+            hide_kiro_home=True,
+            reap_group=True,
+        )
+    )
+    return done.returncode, done.stdout
+
+
+def _ask_private(argv: tuple[str, ...], request: bytes) -> tuple[int, bytes]:
+    """The checker below App Kit level 94, exactly as before: the sandbox spawn pair with
+    ``write_protected_targets()``, which hides ``~/.kiro`` whole, its standard error sent to
+    the null device, and its group killed by :func:`_stop_group`."""
     sandboxed, env, cleanup = sandboxed_spawn_argv(
         list(argv), mode="strict", extra_hidden_dirs=write_protected_targets()
     )
@@ -161,6 +231,8 @@ def _verdict(argv: tuple[str, ...], request: bytes) -> str:
         code, out = _ask(argv, request)
     except subprocess.TimeoutExpired:
         return "timed out"
+    except OutputLimitExceeded:
+        return "invalid response"
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         return "could not run"
     if code != 0:
